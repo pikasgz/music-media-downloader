@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+PATH="/opt/music-media-downloader/.config/spotdl:$PATH"
+export PATH
+
+usage() {
+    cat <<'EOF'
+Usage:
+  music-media-downloader [SPOTIFY_URL_OR_SEARCH]
+  music-media-downloader --video
+
+Download music with SpotDL, or scan the existing music library and download
+matching music videos from YouTube.
+
+Options:
+  -v, --video  Scan the Music directory and download missing music videos.
+  -h, --help   Show this help.
+EOF
+}
+
+resolve_user_dir() {
+    local directory_type="$1"
+    local target_user="${SUDO_USER:-}"
+    local target_home
+
+    if [[ -n "$target_user" && "$EUID" -eq 0 ]]; then
+        target_home="$(getent passwd "$target_user" | cut -d: -f6)"
+        if [[ -z "$target_home" || ! -d "$target_home" ]]; then
+            echo "Could not determine the home directory for $target_user." >&2
+            exit 1
+        fi
+        sudo -u "$target_user" env HOME="$target_home" xdg-user-dir "$directory_type"
+    else
+        xdg-user-dir "$directory_type"
+    fi
+}
+
+download_videos() {
+    local music_folder="$1"
+    local destination="$2"
+    local mp3_file metadata artist title search_query video_id
+    local yt_dlp="/opt/music-media-downloader/venv/bin/yt-dlp"
+    local song_key
+    local -A seen_songs=()
+    local -A seen_video_ids=()
+    local -a mp3_files existing_video_files
+    local filename
+    local scanned=0 downloaded=0 skipped=0
+
+    command -v id3v2 >/dev/null 2>&1 || {
+        echo "id3v2 is required for video downloads." >&2
+        exit 1
+    }
+    [[ -x "$yt_dlp" ]] || {
+        echo "The application yt-dlp environment is missing. Run install.sh again." >&2
+        exit 1
+    }
+
+    [[ -d "$music_folder" ]] || {
+        echo "Music directory does not exist: $music_folder" >&2
+        exit 1
+    }
+    mkdir -p "$destination"
+
+    mapfile -d '' -t mp3_files < <(find "$music_folder" -type f -iname '*.mp3' -print0)
+
+    mapfile -d '' -t existing_video_files < <(find "$destination" -type f -print0)
+    for filename in "${existing_video_files[@]}"; do
+        filename="${filename##*/}"
+        if [[ "$filename" =~ \[([A-Za-z0-9_-]{11})\] ]]; then
+            seen_video_ids["${BASH_REMATCH[1]}"]=1
+        fi
+    done
+
+    if (( ${#mp3_files[@]} == 0 )); then
+        echo "No MP3 files found in $music_folder."
+        return
+    fi
+
+    for mp3_file in "${mp3_files[@]}"; do
+        ((scanned += 1))
+        metadata="$(id3v2 -l "$mp3_file" 2>/dev/null || true)"
+        artist="$(sed -nE 's/^TPE1 .*: //p' <<< "$metadata" | head -n 1)"
+        title="$(sed -nE 's/^TIT2 .*: //p' <<< "$metadata" | head -n 1)"
+
+        if [[ -z "$artist" || -z "$title" ]]; then
+            printf 'Skipping file without artist/title tags: %s\n' "$mp3_file"
+            ((skipped += 1))
+            continue
+        fi
+
+        song_key="${artist,,}|${title,,}"
+        if [[ -n "${seen_songs[$song_key]+x}" ]]; then
+            continue
+        fi
+        seen_songs["$song_key"]=1
+
+        search_query="$artist - $title official music video"
+        printf 'Searching: %s - %s\n' "$artist" "$title"
+
+        video_id="$("$yt_dlp" --get-id "ytsearch1:$search_query" 2>/dev/null | head -n 1 || true)"
+        if [[ -z "$video_id" ]]; then
+            printf 'No YouTube result found: %s - %s\n' "$artist" "$title"
+            ((skipped += 1))
+            continue
+        fi
+
+        if [[ -n "${seen_video_ids[$video_id]+x}" ]]; then
+            printf 'Already downloaded, skipping: %s - %s\n' "$artist" "$title"
+            seen_video_ids["$video_id"]=1
+            ((skipped += 1))
+            continue
+        fi
+
+        seen_video_ids["$video_id"]=1
+        if "$yt_dlp" --no-overwrites \
+            -f 'bestvideo+bestaudio/best' \
+            -o "$destination/%(title)s [%(id)s].%(ext)s" \
+            "https://www.youtube.com/watch?v=$video_id"; then
+            ((downloaded += 1))
+        else
+            printf 'Download failed: %s - %s\n' "$artist" "$title" >&2
+            ((skipped += 1))
+        fi
+    done
+
+    printf '\nScanned: %d | Downloaded: %d | Skipped: %d\n' "$scanned" "$downloaded" "$skipped"
+}
+
+video_mode=false
+query_args=()
+
+while (( $# > 0 )); do
+    case "$1" in
+        -v|--video)
+            video_mode=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            query_args+=("$@")
+            break
+            ;;
+        -*)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            query_args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ "$video_mode" == true && ${#query_args[@]} -gt 0 ]]; then
+    echo "--video does not accept a Spotify URL or search query." >&2
+    usage >&2
+    exit 2
+fi
+if [[ "$video_mode" == false && ${#query_args[@]} -gt 1 ]]; then
+    echo "Provide one Spotify URL or search query." >&2
+    exit 2
+fi
+
+command -v xdg-user-dir >/dev/null 2>&1 || {
+    echo "xdg-user-dirs is required. Install it using your system package manager." >&2
+    exit 1
+}
+
+music_folder="$(resolve_user_dir MUSIC)"
+if [[ -z "$music_folder" || "$music_folder" != /* ]]; then
+    echo "Could not determine a valid absolute Music directory." >&2
+    exit 1
+fi
+
+if [[ "$video_mode" == true ]]; then
+    video_folder="$(resolve_user_dir VIDEOS)"
+    if [[ -z "$video_folder" || "$video_folder" != /* ]]; then
+        echo "Could not determine a valid absolute Videos directory." >&2
+        exit 1
+    fi
+    download_videos "$music_folder" "$video_folder"
+    exit
+fi
+
+if (( ${#query_args[@]} == 0 )); then
+    read -r -p "Enter Spotify link or search query: " query
+else
+    query="${query_args[0]}"
+fi
+
+if [[ -z "$query" ]]; then
+    echo "A Spotify URL or search query is required." >&2
+    exit 1
+fi
+
+spotdl_python="/opt/music-media-downloader/venv/bin/python"
+[[ -x "$spotdl_python" ]] && "$spotdl_python" -m spotdl --help >/dev/null 2>&1 || {
+    echo "SpotDL is not installed in the application virtual environment. Run install.sh again." >&2
+    exit 1
+}
+
+mkdir -p "$music_folder"
+cd "$music_folder"
+"$spotdl_python" -m spotdl \
+    --audio youtube-music \
+    --lyrics genius \
+    --bitrate auto \
+    --format mp3 \
+    --output "{artist},{title},{album}" \
+    --scan-for-songs \
+    --overwrite skip \
+    "$query"
